@@ -334,6 +334,7 @@ Defaults are defined in `core/constants.py`; CLI flags override them.
 | Per-model verification timeout | `--verify-timeout` | `30` seconds |
 | Reasoning effort | `--reasoning-effort` | `auto` |
 | Compact tools | `--compact-tools`, `OPENCODE_BRIDGE_COMPACT_TOOLS` | `always` |
+| Tool call repair attempts | `--tool-repair-attempts`, `OPENCODE_BRIDGE_TOOL_REPAIR_ATTEMPTS` | `1` |
 | `x-opencode-request` header | `--request-id-header`, `OPENCODE_BRIDGE_REQUEST_ID_HEADER` | disabled |
 | Egress pool | `--egress`, `OPENCODE_BRIDGE_EGRESS` | `direct` only |
 | Pause for a failed egress | `--egress-cooldown` | base `60` seconds, maximum `1800` seconds |
@@ -387,6 +388,8 @@ OpenCode may reject "rich" tool declarations — long descriptions and complex J
 - `never` — the mode is off and all tools are declared directly. Use it if the server check is not a problem or you need maximum schema adherence.
 
 The `skill` and `subagent` tools are declared directly, like with the official client. Real client tools with the same names are not replaced.
+
+If the model references an unknown tool, sends invalid arguments, or calls a real tool directly instead of through `execute`, the bridge does not fail the response: it repeats the upstream request and passes the error back to the model as a tool result so it can fix the call. `--tool-repair-attempts` sets the number of retries (default `1`, maximum `3`). If the call cannot be repaired, it is dropped with a warning in the log, while the remaining calls and the response text are still delivered to the client.
 
 ### 🧹 Reasoning trimming
 
@@ -965,6 +968,9 @@ In systemd mode on Linux the same messages also go to the `journalctl --user` jo
 - `Egress ... failed (...); cooling down for ...` — the egress was temporarily excluded from the pool after a connection error; the request was retried through the next available egress.
 - `All egresses are cooling down; next available in ...` — all egresses are temporarily unavailable; the client receives `503` with `Retry-After`.
 - `Compact tool mode enabled: ...` — compact tool mode is enabled (once per run).
+- `Repairing tool call: ...` — the model referenced an unknown tool, sent invalid arguments, or called a real tool directly; the bridge repeats the request with the tool error so the model can fix the call.
+- `Tool call repair failed: ...` — the call could not be fixed within the retry budget; the bad call is dropped and the response is not interrupted.
+- `Dropped tool call: ...` — the call was dropped because of an unknown name, invalid arguments, or a wrong route after the retry budget was exhausted.
 - `Request shape (status ...): ...` — the shape of a rejected upstream request (number of tools, their total descriptions/schemas, presence of `<env>`, body size) without content; it helps distinguish quota from a shape rejection. The line is written for any `4xx`/`5xx` response.
 - Every log line inside a request has a `request=msg_...` suffix; the identifier is taken from the incoming `x-opencode-request` if it is valid, otherwise it is generated. With `--request-id-header` the same identifier is sent upstream in the `x-opencode-request` header.
 - `Loaded cached model catalog: ...` — the model list was loaded from disk because upstream was unavailable at startup.

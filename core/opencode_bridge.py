@@ -89,7 +89,10 @@ COMPACT_ANCHOR_TOOLS = [
         "type": "function",
         "function": {
             "name": name,
-            "description": "Protocol anchor. Do not call this tool directly; use execute.",
+            "description": (
+                "Protocol placeholder declared only to satisfy the API. It is never callable, including through "
+                "execute. Call real tools from the system prompt catalog through execute."
+            ),
             "parameters": ANCHOR_SCHEMA,
             "strict": False,
         },
@@ -102,7 +105,8 @@ EXECUTE_TOOL = {
         "name": EXECUTE_TOOL_NAME,
         "description": (
             'Run one of the client\'s tools. Pass {"tool": "<wire tool name>", "arguments": <JSON object>}. '
-            "The tool catalog and parameter schemas are in the system prompt. Do not call tools that are not listed there."
+            "The tool catalog and parameter schemas are in the system prompt. The tool value must exactly match one "
+            "of the listed names; never pass a protocol anchor name."
         ),
         "parameters": {
             "type": "object",
@@ -131,6 +135,27 @@ class ModelCatalog:
 
 class InvalidUpstreamKey(RuntimeError):
     pass
+
+
+class ToolCallError(ValueError):
+    def __init__(self, message: str, tool: str = "") -> None:
+        super().__init__(message)
+        self.tool = tool
+
+
+class UnknownToolError(ToolCallError):
+    def __init__(self, tool: str) -> None:
+        super().__init__(c.MSG_COMPACT_TOOL_UNKNOWN, tool)
+
+
+class InvalidToolArgumentsError(ToolCallError):
+    def __init__(self, tool: str = "") -> None:
+        super().__init__(c.MSG_COMPACT_TOOL_ARGS, tool)
+
+
+class WrongToolRouteError(ToolCallError):
+    def __init__(self, tool: str) -> None:
+        super().__init__(c.MSG_COMPACT_TOOL_ROUTE, tool)
 
 
 def _ensure_library(pkg: str, inst: str) -> None:
@@ -566,32 +591,32 @@ class ToolNameMap:
             try:
                 data = json.loads(raw)
             except (json.JSONDecodeError, ValueError) as error:
-                raise ValueError(c.MSG_COMPACT_TOOL_ARGS) from error
+                raise InvalidToolArgumentsError() from error
         elif isinstance(raw, dict):
             data = raw
         else:
-            raise TypeError(c.MSG_COMPACT_TOOL_ARGS)
+            raise InvalidToolArgumentsError()
         if not isinstance(data, dict):
-            raise TypeError(c.MSG_COMPACT_TOOL_ARGS)
+            raise InvalidToolArgumentsError()
         tool = data.get("tool") or data.get("name")
         arguments = data.get("arguments", data.get("input", data.get("args", {})))
         if not isinstance(tool, str) or not tool:
-            raise ValueError(c.MSG_COMPACT_TOOL_ARGS)
+            raise InvalidToolArgumentsError()
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(arguments)
             except (json.JSONDecodeError, ValueError) as error:
-                raise ValueError(c.MSG_COMPACT_TOOL_ARGS) from error
+                raise InvalidToolArgumentsError(tool) from error
         if arguments is None:
             arguments = {}
         if not isinstance(arguments, dict):
-            raise TypeError(c.MSG_COMPACT_TOOL_ARGS)
+            raise InvalidToolArgumentsError(tool)
         if tool in self.safe_to_original:
             original = self.safe_to_original[tool]
         elif tool in self.original_to_safe:
             original = tool
         else:
-            raise ValueError(c.MSG_COMPACT_TOOL_UNKNOWN)
+            raise UnknownToolError(tool)
         return {"name": str(original), "arguments": json.dumps(arguments, ensure_ascii=False)}
 
     def needs_compaction(self, tools: list[Any], mode: str) -> bool:
@@ -737,14 +762,8 @@ def sanitize_tools(tools: list[Any], names: ToolNameMap) -> list[Any]:
 
 def compact_tool_catalog(tools: list[Any], skip_names: Any = frozenset()) -> str:
     direct = sorted(name for name in skip_names if isinstance(name, str) and name)
-    lines = [
-        "Tool execution:",
-        'Tools are not declared directly. Call execute with {"tool": "<name>", "arguments": <JSON object>}.',
-        "Only use the tool names listed below. Do not call protocol anchors.",
-    ]
-    if direct:
-        lines.append(f"Direct tools (call without execute): {', '.join(direct)}.")
-    lines.append("Available tools:")
+    entries: list[str] = []
+    available: set[str] = set()
     for tool in tools:
         if not isinstance(tool, dict):
             continue
@@ -754,6 +773,7 @@ def compact_tool_catalog(tools: list[Any], skip_names: Any = frozenset()) -> str
         name = function.get("name")
         if not isinstance(name, str) or not name or name in skip_names or name == EXECUTE_TOOL_NAME:
             continue
+        available.add(name)
         description = str(function.get("description") or "").strip()
         if len(description) > c.COMPACT_TOOL_DESCRIPTION_CHARS:
             description = description[: c.COMPACT_TOOL_DESCRIPTION_CHARS].rstrip() + "..."
@@ -769,8 +789,21 @@ def compact_tool_catalog(tools: list[Any], skip_names: Any = frozenset()) -> str
         line = f"- {name}"
         if description:
             line = f"{line}: {description}"
-        lines.append(line)
-        lines.append(f"  arguments schema: {schema}")
+        entries.append(line)
+        entries.append(f"  arguments schema: {schema}")
+    blocked = [name for name in ANCHOR_TOOL_ORDER if name not in available]
+    lines = [
+        "Tool execution:",
+        'Tools are not declared directly. Call execute with {"tool": "<name>", "arguments": <JSON object>}.',
+        "Only use the exact tool names listed below.",
+        "Do not call protocol anchors.",
+    ]
+    if blocked:
+        lines.append(c.COMPACT_ANCHOR_HINT.format(", ".join(blocked)))
+    if direct:
+        lines.append(f"Direct tools (call without execute): {', '.join(direct)}.")
+    lines.append("Available tools:")
+    lines.extend(entries)
     return "\n".join(lines)
 
 
@@ -1642,21 +1675,135 @@ def resolved_tool_calls(state: dict[str, Any], names: ToolNameMap | None) -> lis
     return calls
 
 
-def router_batch_error(state: dict[str, Any], names: ToolNameMap | None) -> str:
-    if names is None or not names.compact:
-        return ""
-    calls = state.get("tool_calls")
-    if not isinstance(calls, dict):
-        return ""
-    for raw in calls.values():
-        function = raw.get("function") if isinstance(raw, dict) else None
-        if not isinstance(function, dict) or function.get("name") != EXECUTE_TOOL_NAME:
-            continue
+def reasoning_field_for(state: BridgeState, model: str) -> str:
+    field = state.model_reasoning.get(model, "")
+    if not field and ("deepseek" in model.lower() or "deepseek" in state.model_apis.get(model, "").lower()):
+        field = "reasoning_content"
+    return field if field and REASONING_FIELD_RE.fullmatch(field) else ""
+
+
+def tool_error_payload(error: ToolCallError, names: ToolNameMap) -> str:
+    if isinstance(error, UnknownToolError):
+        available = ", ".join(sorted(name for name in names.safe_to_original if name and name != EXECUTE_TOOL_NAME))
+        if len(available) > 1500:
+            available = available[:1500].rstrip() + "..."
+        return c.TOOL_REPAIR_UNKNOWN.format(error.tool or EXECUTE_TOOL_NAME, available or "none")
+    if isinstance(error, InvalidToolArgumentsError):
+        return c.TOOL_REPAIR_ARGS.format(error.tool or EXECUTE_TOOL_NAME)
+    if isinstance(error, WrongToolRouteError):
+        return c.TOOL_REPAIR_ROUTE.format(error.tool or EXECUTE_TOOL_NAME)
+    return c.TOOL_REPAIR_BATCH
+
+
+def tool_call_error_in(function: Any, names: ToolNameMap) -> ToolCallError | None:
+    if not isinstance(function, dict) or not names.compact:
+        return None
+    name = function.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    if name == EXECUTE_TOOL_NAME:
         try:
             names.expand(function)
-        except (TypeError, ValueError) as error:
-            return str(error)
-    return ""
+        except ToolCallError as error:
+            return error
+        except (TypeError, ValueError):
+            return None
+        return None
+    if name in names.anchor_names:
+        return WrongToolRouteError(name) if name in names.safe_to_original else None
+    if name not in names.direct_names and name in names.safe_to_original:
+        return WrongToolRouteError(name)
+    return None
+
+
+def repair_request_body(
+    upstream_body: dict[str, Any],
+    names: ToolNameMap,
+    calls: Any,
+    content: Any,
+    reasoning: Any,
+    reasoning_field: str,
+) -> dict[str, Any] | None:
+    if not isinstance(calls, dict) or not calls:
+        return None
+    messages = upstream_body.get("messages")
+    if not isinstance(messages, list):
+        return None
+    assistant_calls: list[dict[str, Any]] = []
+    tool_messages: list[dict[str, Any]] = []
+    for _, raw in sorted(calls.items()):
+        if not isinstance(raw, dict):
+            return None
+        function = raw.get("function")
+        call_id = raw.get("id")
+        if not isinstance(function, dict) or not isinstance(call_id, str) or not call_id:
+            return None
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            return None
+        arguments = function.get("arguments")
+        assistant_calls.append(
+            {
+                "id": call_id,
+                "type": raw.get("type") or "function",
+                "function": {"name": name, "arguments": arguments if isinstance(arguments, str) else "{}"},
+            }
+        )
+        error = tool_call_error_in(function, names)
+        tool_messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": tool_error_payload(error, names) if error is not None else c.TOOL_REPAIR_BATCH,
+            }
+        )
+    assistant: dict[str, Any] = {
+        "role": "assistant",
+        "content": content if isinstance(content, str) and content else None,
+        "tool_calls": assistant_calls,
+    }
+    if isinstance(reasoning, str) and reasoning:
+        assistant[reasoning_field or "reasoning_content"] = reasoning
+    elif reasoning_field:
+        assistant[reasoning_field] = ""
+    repair = dict(upstream_body)
+    repair["messages"] = [*messages, assistant, *tool_messages]
+    return repair
+
+
+def drop_invalid_tool_calls(state: dict[str, Any], names: ToolNameMap) -> list[str]:
+    calls = state.get("tool_calls")
+    dropped: list[str] = []
+    if not isinstance(calls, dict):
+        return dropped
+    for index in list(calls):
+        raw = calls.get(index)
+        function = raw.get("function") if isinstance(raw, dict) else None
+        if not isinstance(function, dict):
+            continue
+        error = tool_call_error_in(function, names)
+        if error is None:
+            continue
+        label = error.tool or EXECUTE_TOOL_NAME
+        dropped.append(f"{label}: {error}")
+        if _DEBUG:
+            _safe_log_info(c.MSG_TOOL_CALL_DETAIL.format(str(function.get("arguments") or "")[:500]))
+        calls.pop(index, None)
+    return dropped
+
+
+def router_tool_error(state: dict[str, Any], names: ToolNameMap | None) -> ToolCallError | None:
+    if names is None or not names.compact:
+        return None
+    calls = state.get("tool_calls")
+    if not isinstance(calls, dict):
+        return None
+    for raw in calls.values():
+        function = raw.get("function") if isinstance(raw, dict) else None
+        error = tool_call_error_in(function, names)
+        if error is not None:
+            return error
+    return None
 
 
 def tool_batch_error(state: dict[str, Any], names: ToolNameMap | None = None) -> str:
@@ -2091,6 +2238,7 @@ class BridgeState:
         self.compact_tools_mode = (
             str(getattr(args, "compact_tools", c.DEFAULT_COMPACT_TOOLS) or c.DEFAULT_COMPACT_TOOLS).strip().lower()
         )
+        self.tool_repair_attempts = max(0, int(getattr(args, "tool_repair_attempts", c.DEFAULT_TOOL_REPAIR_ATTEMPTS)))
         self.compact_logged = False
         self.egress_pool = EgressPool(
             list(getattr(args, "egress", None) or []),
@@ -3932,6 +4080,7 @@ async def execute_upstream(
         session_id = state.session_id_for(body.get("messages"))
     upstream_body, names = state.normalize_body(body, session_id)
     model = str(upstream_body.get("model") or "")
+    reasoning_field = reasoning_field_for(state, model)
     started = time.monotonic()
     attempts = state.retry_attempts
     status = 0
@@ -4072,18 +4221,49 @@ async def execute_upstream(
             ),
             names,
         )
-    router_error = router_batch_error(parsed, names)
-    if router_error:
-        _safe_log_warning(c.MSG_UPSTREAM_ERROR.format(status, router_error))
-        _safe_log_info(c.MSG_CHAT.format(model, wants_stream, 502, elapsed))
-        return (
-            None,
-            web.json_response(
-                {"error": {"type": "upstream_error", "message": router_error}},
-                status=502,
-            ),
+    router_error = router_tool_error(parsed, names)
+    repaired = 0
+    while router_error is not None and repaired < state.tool_repair_attempts:
+        repair_body = repair_request_body(
+            upstream_body,
             names,
+            parsed["tool_calls"],
+            parsed["content"],
+            parsed["reasoning"],
+            reasoning_field,
         )
+        if repair_body is None:
+            break
+        repaired += 1
+        _safe_log_info(c.MSG_TOOL_REPAIR.format(str(router_error)))
+        repair_request_id = safe_request_id(f"{request_id}:r{repaired}") if request_id else ""
+        try:
+            status, text, retry_after = await state.call_upstream(
+                repair_body,
+                session_id=session_id,
+                parent_id=parent_id,
+                project_id=project_id,
+                fork_id=fork_id,
+                request_id=repair_request_id,
+            )
+        except Exception:
+            break
+        if status != 200:
+            break
+        parsed = parse_response(text)
+        if parsed["error"] or parsed.get("finish_failure"):
+            break
+        if tool_batch_error(parsed, names):
+            break
+        upstream_body = repair_body
+        router_error = router_tool_error(parsed, names)
+    if router_error is not None:
+        _safe_log_warning(c.MSG_TOOL_REPAIR_FAILED.format(str(router_error)))
+        for dropped in drop_invalid_tool_calls(parsed, names):
+            _safe_log_warning(c.MSG_TOOL_CALL_DROPPED.format(dropped))
+        if not parsed["tool_calls"] and parsed["finish"] == "tool_calls":
+            parsed["finish"] = "stop"
+        status = 200
     if not parsed.get("saw_finish"):
         _safe_log_warning(c.MSG_UPSTREAM_ERROR.format(status, c.MSG_STREAM_INCOMPLETE))
         _safe_log_info(c.MSG_CHAT.format(model, wants_stream, 502, elapsed))
@@ -4284,6 +4464,27 @@ def sse_headers(state: BridgeState) -> dict[str, str]:
     return headers
 
 
+async def await_with_keepalive(awaitable: Any, response: web.StreamResponse, interval: float) -> Any:
+    task = asyncio.ensure_future(awaitable)
+    try:
+        while True:
+            if interval <= 0:
+                return await task
+            try:
+                return await asyncio.wait_for(asyncio.shield(task), timeout=interval)
+            except asyncio.TimeoutError:
+                await response.write(b": keepalive\n\n")
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+
 async def stream_chat(
     request: web.Request,
     state: BridgeState,
@@ -4355,8 +4556,12 @@ async def stream_chat(
     saw_event = False
     stream_status = 200
     finish_value: str | None = None
+    reply_text = ""
+    reply_reasoning = ""
+    repair_count = 0
+    reasoning_field = reasoning_field_for(state, model)
 
-    def build_calls() -> list[dict[str, Any]]:
+    def build_calls(drop_errors: bool = False) -> list[dict[str, Any]]:
         calls: list[dict[str, Any]] = []
         dropped_anchor = False
         dropped_compact = False
@@ -4368,16 +4573,35 @@ async def stream_chat(
             call_id = raw.get("id")
             if not isinstance(call_id, str) or not call_id:
                 raise ValueError(c.MSG_TOOL_BATCH_INVALID)
-            if wire_name in names.anchor_names:
-                dropped_anchor = True
-                continue
-            if names.compact and wire_name != EXECUTE_TOOL_NAME and wire_name not in names.direct_names:
-                dropped_compact = True
+            anchor_route = wire_name in names.anchor_names
+            compact_route = names.compact and wire_name != EXECUTE_TOOL_NAME and wire_name not in names.direct_names
+            if anchor_route or compact_route:
+                error = tool_call_error_in(function, names)
+                if error is not None and not drop_errors:
+                    raise error
+                if error is not None:
+                    label = error.tool or wire_name
+                    _safe_log_warning(c.MSG_TOOL_CALL_DROPPED.format(f"{label}: {error}"))
+                    if _DEBUG:
+                        _safe_log_info(c.MSG_TOOL_CALL_DETAIL.format(str(function.get("arguments") or "")[:500]))
+                elif anchor_route:
+                    dropped_anchor = True
+                else:
+                    dropped_compact = True
                 continue
             name = names.restore(wire_name)
             arguments = function["arguments"] or "{}"
             if names.compact and wire_name == EXECUTE_TOOL_NAME:
-                expanded = names.expand(function)
+                try:
+                    expanded = names.expand(function)
+                except ToolCallError as error:
+                    if not drop_errors:
+                        raise
+                    label = error.tool or EXECUTE_TOOL_NAME
+                    _safe_log_warning(c.MSG_TOOL_CALL_DROPPED.format(f"{label}: {error}"))
+                    if _DEBUG:
+                        _safe_log_info(c.MSG_TOOL_CALL_DETAIL.format(str(function.get("arguments") or "")[:500]))
+                    continue
                 if expanded is not None:
                     name = expanded["name"]
                     arguments = expanded["arguments"]
@@ -4406,7 +4630,10 @@ async def stream_chat(
 
     def pending_effective() -> bool:
         for raw in pending_calls.values():
-            wire_name = raw["function"]["name"]
+            function = raw["function"]
+            wire_name = function["name"]
+            if isinstance(wire_name, str) and wire_name and tool_call_error_in(function, names) is not None:
+                return True
             if wire_name in names.anchor_names:
                 continue
             if names.compact and wire_name != EXECUTE_TOOL_NAME and wire_name not in names.direct_names:
@@ -4494,6 +4721,14 @@ async def stream_chat(
                 container_key = "message"
                 container = choice["message"]
             if isinstance(container, dict):
+                chunk_text = container.get("content")
+                if isinstance(chunk_text, str):
+                    reply_text += chunk_text
+                for reasoning_key in ("reasoning_content", "reasoning", "thinking"):
+                    chunk_reasoning = container.get(reasoning_key)
+                    if isinstance(chunk_reasoning, str):
+                        reply_reasoning += chunk_reasoning
+                        break
                 incoming = container.get("tool_calls")
                 legacy = container.get("function_call")
                 if (not isinstance(incoming, list) or not incoming) and isinstance(legacy, dict):
@@ -4549,6 +4784,72 @@ async def stream_chat(
             if saw_calls and finish == "tool_calls":
                 try:
                     expanded = build_calls()
+                except ToolCallError as error:
+                    repaired = False
+                    if repair_count < state.tool_repair_attempts:
+                        repair_body = repair_request_body(
+                            upstream_body,
+                            names,
+                            pending_calls,
+                            reply_text,
+                            reply_reasoning,
+                            reasoning_field,
+                        )
+                        if repair_body is not None:
+                            repair_count += 1
+                            _safe_log_info(c.MSG_TOOL_REPAIR.format(str(error)))
+                            await relay.close()
+                            repair_request_id = safe_request_id(f"{request_id}:r{repair_count}") if request_id else ""
+                            try:
+                                repair_generator, repair_first, _ = await await_with_keepalive(
+                                    open_upstream_stream(
+                                        state,
+                                        repair_body,
+                                        session_id,
+                                        parent_id,
+                                        project_id,
+                                        fork_id,
+                                        repair_request_id,
+                                    ),
+                                    response,
+                                    state.heartbeat_interval,
+                                )
+                            except Exception:
+                                repair_generator, repair_first = None, None
+                            repair_status = (
+                                int(repair_first[1]) if repair_first is not None and repair_first[0] == "status" else 0
+                            )
+                            if repair_generator is not None and repair_status == 200:
+                                relay = StreamRelay(
+                                    repair_generator,
+                                    response,
+                                    state.heartbeat_interval,
+                                    state.body_idle_timeout,
+                                )
+                                pending_calls.clear()
+                                call_state["tool_calls_invalid"] = False
+                                saw_calls = False
+                                tool_finish = False
+                                saw_finish = False
+                                finish_value = None
+                                saw_event = False
+                                reply_text = ""
+                                reply_reasoning = ""
+                                upstream_body = repair_body
+                                repaired = True
+                            elif repair_generator is not None:
+                                await repair_generator.aclose()
+                    if repaired:
+                        continue
+                    _safe_log_warning(c.MSG_TOOL_REPAIR_FAILED.format(str(error)))
+                    try:
+                        expanded = build_calls(drop_errors=True)
+                    except (TypeError, ValueError) as drop_error:
+                        interrupted = str(drop_error)[:300]
+                        stream_status = 502
+                        _safe_log_warning(c.MSG_STREAM_ERROR.format(interrupted))
+                        await response.write(stream_error_event(interrupted))
+                        break
                 except (TypeError, ValueError) as error:
                     interrupted = str(error)[:300]
                     stream_status = 502
@@ -5038,6 +5339,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=compact_default,
     )
     parser.add_argument(
+        "--tool-repair-attempts",
+        type=int,
+        default=env_int("OPENCODE_BRIDGE_TOOL_REPAIR_ATTEMPTS", c.DEFAULT_TOOL_REPAIR_ATTEMPTS),
+    )
+    parser.add_argument(
         "--request-id-header",
         action=argparse.BooleanOptionalAction,
         default=env_bool("OPENCODE_BRIDGE_REQUEST_ID_HEADER", c.DEFAULT_REQUEST_ID_HEADER),
@@ -5111,6 +5417,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.min_output_tokens = max(1, int(args.min_output_tokens))
     args.egress_cooldown = max(1.0, float(args.egress_cooldown))
     args.compact_tools = str(args.compact_tools or c.DEFAULT_COMPACT_TOOLS).strip().lower()
+    args.tool_repair_attempts = min(c.MAX_TOOL_REPAIR_ATTEMPTS, max(0, int(args.tool_repair_attempts)))
     effort = str(args.reasoning_effort or c.OPENCODE_BRIDGE_REASONING_EFFORT).strip().lower()
     if effort not in ("auto", "client", *c.REASONING_EFFORT_VALUES):
         _safe_log_warning(c.MSG_REASONING_EFFORT_INVALID.format(effort))

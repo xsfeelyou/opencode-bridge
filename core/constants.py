@@ -39,6 +39,9 @@ COMPACT_TOOL_SCHEMA_CHARS = 6000
 COMPACT_TOOL_DESC_TOTAL_LIMIT = 6000
 COMPACT_TOOL_SCHEMA_NODES_LIMIT = 300
 DEFAULT_COMPACT_TOOLS = COMPACT_TOOLS_ALWAYS
+COMPACT_ANCHOR_HINT = (
+    "These protocol anchor names are never valid inside execute: {0}. Use one of the tool names listed below instead."
+)
 DEFAULT_EGRESS_COOLDOWN_SECONDS = 60.0
 DEFAULT_EGRESS_MAX_COOLDOWN_SECONDS = 1800.0
 EGRESS_TRANSPORT_COOLDOWN_SECONDS = 15.0
@@ -183,8 +186,23 @@ MSG_CATALOG_INVALID = "The OpenCode model catalog returned no valid model record
 MSG_COMPACT_TOOLS = "Compact tool mode enabled: {0} tools routed through execute"
 MSG_COMPACT_TOOL_UNKNOWN = "execute referenced an unknown tool"
 MSG_COMPACT_TOOL_ARGS = "execute arguments are invalid"
+MSG_COMPACT_TOOL_ROUTE = "tool must be called through execute"
 MSG_ANCHOR_CALL_DROPPED = "Dropped a call to a protocol anchor tool"
 MSG_COMPACT_CALL_DROPPED = "Dropped a non-execute tool call in compact mode"
+MSG_TOOL_REPAIR = "Repairing tool call: {0}"
+MSG_TOOL_REPAIR_FAILED = "Tool call repair failed: {0}"
+MSG_TOOL_CALL_DROPPED = "Dropped tool call: {0}"
+MSG_TOOL_CALL_DETAIL = "Dropped tool call arguments: {0}"
+TOOL_REPAIR_UNKNOWN = (
+    'Unknown tool "{0}". execute accepts only these names: {1}. Re-issue the entire batch with one of them.'
+)
+TOOL_REPAIR_ARGS = 'Invalid arguments for execute: {0}. Re-issue the entire batch with a JSON object in "arguments".'
+TOOL_REPAIR_BATCH = "Not executed: the batch was rejected because another call was invalid. Re-issue the entire batch."
+TOOL_REPAIR_ROUTE = (
+    'Tool "{0}" must be called through execute: {{"tool": "{0}", "arguments": {{...}}}}. Re-issue the entire batch.'
+)
+DEFAULT_TOOL_REPAIR_ATTEMPTS = 1
+MAX_TOOL_REPAIR_ATTEMPTS = 3
 MSG_EGRESS_DIRECT_LABEL = "direct (this machine)"
 MSG_EGRESS_INVALID_LABEL = "invalid egress"
 MSG_EGRESS_INVALID_URL = "not a valid URL"
