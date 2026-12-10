@@ -1,0 +1,2 @@
+[files]
+extend-exclude = [".venv/**", "venv/**", "logs/**", "data/**"]

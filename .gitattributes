@@ -1,0 +1,16 @@
+* text=auto
+
+*.py text eol=lf
+*.md text
+*.json text
+*.toml text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+.env* text eol=lf
+
+*.png binary
+*.ico binary
+*.lnk binary
