@@ -131,6 +131,7 @@ class ModelCatalog:
     outputs: dict[str, int] = field(default_factory=dict)
     apis: dict[str, str] = field(default_factory=dict)
     reasoning: dict[str, str] = field(default_factory=dict)
+    go_names: set[str] = field(default_factory=set)
 
 
 class InvalidUpstreamKey(RuntimeError):
@@ -1314,7 +1315,7 @@ def first_token_received(text: str) -> bool:
     parsed = parse_response(text)
     if parsed["error"]:
         return True
-    return bool(parsed["content"] or parsed["reasoning"] or parsed["tool_calls"])
+    return bool(parsed["content"] or parsed["reasoning"] or parsed["reasoning_details"] or parsed["tool_calls"])
 
 
 class SseDecoder:
@@ -1590,6 +1591,12 @@ def parse_payload(payload: Any, state: dict[str, Any]) -> None:
         reasoning = container.get("thinking")
     if reasoning is not None:
         state["reasoning"] += content_text(reasoning)
+    reasoning_details = container.get("reasoning_details")
+    details = state.setdefault("reasoning_details", [])
+    if isinstance(reasoning_details, list):
+        details.extend(reasoning_details)
+    elif reasoning_details:
+        details.append(reasoning_details)
     merge_tool_calls(state, container.get("tool_calls"))
     function_call = container.get("function_call")
     if isinstance(function_call, dict):
@@ -1853,6 +1860,7 @@ def parse_response(text: str) -> dict[str, Any]:
         "created": 0,
         "content": "",
         "reasoning": "",
+        "reasoning_details": [],
         "finish": "stop",
         "saw_finish": False,
         "finish_failure": "",
@@ -1973,6 +1981,8 @@ async def peek_stream_events(
                 for name in ("reasoning_content", "reasoning", "thinking"):
                     if content_text(container.get(name)):
                         return prefix, False, ""
+                if container.get("reasoning_details"):
+                    return prefix, False, ""
             finish_raw = choice.get("finish_reason")
             if finish_raw is not None:
                 _, failure = normalized_finish(finish_raw)
@@ -2071,6 +2081,8 @@ def to_completion(state: dict[str, Any], model: str, names: ToolNameMap | None =
     message: dict[str, Any] = {"role": "assistant", "content": None if not content and calls else content}
     if state["reasoning"]:
         message["reasoning_content"] = state["reasoning"]
+    if state.get("reasoning_details"):
+        message["reasoning_details"] = state["reasoning_details"]
     if calls:
         message["tool_calls"] = calls
     finish = state["finish"] or ("tool_calls" if calls else "stop")
@@ -2261,6 +2273,9 @@ class BridgeState:
         self.model_reasoning: dict[str, str] = {}
         self.known_models: set[str] = set()
         self.available_models: set[str] = set()
+        self.rejected_models: set[str] = set()
+        self.model_retry_at: dict[str, float] = {}
+        self.go_models: set[str] = set()
         self.extra_models: list[str] = []
         self.extra_efforts: dict[str, list[str]] = {}
         self.extra_contexts: dict[str, str] = {}
@@ -2268,7 +2283,6 @@ class BridgeState:
         self.extra_outputs: dict[str, int] = {}
         self.extra_apis: dict[str, str] = {}
         self.extra_reasoning: dict[str, str] = {}
-        self.discover_enabled = bool(getattr(args, "discover_models", c.DISCOVER_MODELS)) and not self.all_models
         self.models_verified = False
         self.models_live = False
         self.models_refresh_failed = False
@@ -2294,7 +2308,6 @@ class BridgeState:
         self.catalog_etag = ""
         self.catalog_retry_at = 0.0
         self.catalog_server_retry_at = 0.0
-        self.catalog_source = ""
         self.transport = "none"
         self.models_lock = asyncio.Lock()
         self.socks_lock = asyncio.Lock()
@@ -2485,7 +2498,11 @@ class BridgeState:
         if not name:
             return False
         api = item.get("api")
-        if isinstance(api, dict) and not isinstance(api.get("chat-completions"), dict):
+        if (
+            isinstance(api, dict)
+            and not isinstance(api.get("chat-completions"), dict)
+            and not isinstance(api.get("responses"), dict)
+        ):
             return False
         modalities = item.get("modalities")
         if isinstance(modalities, dict):
@@ -2497,6 +2514,18 @@ class BridgeState:
         if self.all_models:
             return True
         return is_free_model(item)
+
+    def set_go_models(self, names: set[str]) -> None:
+        self.go_models = set(names)
+        if not self.go_models:
+            return
+        self.known_models -= self.go_models
+        self.available_models -= self.go_models
+        self.rejected_models -= self.go_models
+        for name in self.go_models:
+            self.model_retry_at.pop(name, None)
+        if self.extra_models:
+            self.extra_models = [name for name in self.extra_models if name not in self.go_models]
 
     def resolve_model(self, name: str) -> str:
         name = str(name or "").strip()
@@ -3083,6 +3112,14 @@ class BridgeState:
         if not catalog.names:
             raise ValueError(c.MSG_CATALOG_INVALID)
         catalog.names.sort()
+        go_provider = payload.get("opencode-go")
+        if not isinstance(go_provider, dict) and isinstance(providers, dict):
+            go_provider = providers.get("opencode-go")
+        go_raw = go_provider.get("models") if isinstance(go_provider, dict) else None
+        if isinstance(go_raw, dict):
+            catalog.go_names = {str(name) for name in go_raw}
+        elif isinstance(go_raw, list):
+            catalog.go_names = {str(item.get("id")) for item in go_raw if isinstance(item, dict) and item.get("id")}
         return catalog
 
     def note_catalog_retry(self, retry_after: str) -> None:
@@ -3131,71 +3168,6 @@ class BridgeState:
                     self.catalog_etag = etag_sink[0] if etag_sink else ""
                 return catalog
         raise ValueError(str(last_error) if last_error is not None else c.MSG_CATALOG_INVALID)
-
-    async def fetch_primary_catalog(self) -> ModelCatalog | None:
-        try:
-            catalog = await self.fetch_catalog_models()
-            self.catalog_source = "catalog" if catalog is not None else "none"
-            if catalog is not None:
-                return catalog
-            return None
-        except Exception as error:
-            _safe_log_warning(c.MSG_MODELS_CATALOG_UNAVAILABLE.format(error))
-            self.catalog_source = "inference"
-            return await self.fetch_models()
-
-    async def discover_models(self, current: set[str]) -> list[str]:
-        if not self.discover_enabled:
-            return []
-        if time.monotonic() < max(self.catalog_retry_at, self.catalog_server_retry_at):
-            return list(self.extra_models)
-        _safe_log_info(c.MSG_MODELS_DISCOVERING)
-        try:
-            catalog = await self.fetch_catalog_models()
-        except Exception as error:
-            _safe_log_warning(c.MSG_MODELS_CATALOG_UNAVAILABLE.format(error))
-            return []
-        if catalog is None:
-            return list(self.extra_models)
-        if not catalog.names:
-            _safe_log_warning(c.MSG_MODELS_CATALOG_EMPTY)
-            return []
-        candidates = sorted(
-            name for name in catalog.names if name not in current and name not in set(self.extra_models)
-        )
-        if not candidates:
-            return list(self.extra_models)
-        if self.verify_models_enabled:
-            available, _ = await self.ping_models(candidates, silent=True, strict=True)
-            selected = set(available)
-        else:
-            selected = set(candidates)
-        catalog_names = set(catalog.names)
-        existing = [name for name in self.extra_models if name in catalog_names]
-        added = [name for name in candidates if name in selected]
-        self.extra_models = [*existing, *added]
-        self.extra_efforts = {
-            name: catalog.efforts.get(name, self.extra_efforts.get(name, [])) for name in self.extra_models
-        }
-        self.extra_contexts = {
-            name: catalog.contexts.get(name, self.extra_contexts.get(name, "")) for name in self.extra_models
-        }
-        self.extra_inputs = {
-            name: catalog.inputs.get(name, self.extra_inputs.get(name, 0)) for name in self.extra_models
-        }
-        self.extra_outputs = {
-            name: catalog.outputs.get(name, self.extra_outputs.get(name, 0)) for name in self.extra_models
-        }
-        self.extra_apis = {name: catalog.apis.get(name, self.extra_apis.get(name, "")) for name in self.extra_models}
-        self.extra_reasoning = {
-            name: catalog.reasoning.get(name, self.extra_reasoning.get(name, "")) for name in self.extra_models
-        }
-        for name in added:
-            effort_text = ", ".join(self.extra_efforts.get(name) or []) or c.MSG_MODEL_NO_EFFORT
-            context_text = self.extra_contexts.get(name) or c.MSG_MODEL_NO_CONTEXT
-            _safe_log_info(c.MSG_MODEL_ADDED.format(name, context_text, effort_text))
-        _safe_log_info(c.MSG_MODELS_DISCOVERED.format(len(added)))
-        return list(self.extra_models)
 
     def apply_models(
         self,
@@ -3256,25 +3228,18 @@ class BridgeState:
     def save_catalog_cache(self) -> None:
         try:
             payload = {
-                "version": c.CATALOG_CACHE_VERSION,
                 "saved_at": int(time.time()),
                 "etag": self.catalog_etag,
                 "names": list(self.models_cache),
                 "known": sorted(self.known_models),
                 "available": sorted(self.available_models),
-                "extra": list(self.extra_models),
+                "go_models": sorted(self.go_models),
                 "efforts": self.model_efforts,
                 "contexts": self.model_contexts,
                 "inputs": self.model_inputs,
                 "outputs": self.model_outputs,
                 "apis": self.model_apis,
                 "reasoning": self.model_reasoning,
-                "extra_efforts": self.extra_efforts,
-                "extra_contexts": self.extra_contexts,
-                "extra_inputs": self.extra_inputs,
-                "extra_outputs": self.extra_outputs,
-                "extra_apis": self.extra_apis,
-                "extra_reasoning": self.extra_reasoning,
             }
             raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             if len(raw) > c.CATALOG_CACHE_MAX_BYTES:
@@ -3308,7 +3273,7 @@ class BridgeState:
                 payload = json.load(handle)
         except (OSError, TypeError, ValueError):
             return False
-        if not isinstance(payload, dict) or payload.get("version") != c.CATALOG_CACHE_VERSION:
+        if not isinstance(payload, dict):
             return False
         saved_at = payload.get("saved_at")
         if (
@@ -3360,13 +3325,25 @@ class BridgeState:
                 return set()
             return {str(value) for value in raw if isinstance(value, str)}
 
+        cached_go = str_set("go_models")
+        if cached_go:
+            self.go_models |= cached_go
+        names = [name for name in names if name not in self.go_models]
+        if not names:
+            return False
         self.models_cache = names
-        self.known_models = str_set("known") or set(names)
-        self.available_models = str_set("available") or set(names)
-        raw_extra = payload.get("extra")
-        self.extra_models = (
-            [str(name) for name in raw_extra if isinstance(name, str)] if isinstance(raw_extra, list) else []
-        )
+        self.known_models = (str_set("known") or set(names)) - self.go_models
+        self.available_models = (str_set("available") or set(names)) - self.go_models
+        self.rejected_models = self.known_models - self.available_models
+        self.extra_models = []
+        self.extra_efforts = {}
+        self.extra_contexts = {}
+        self.extra_inputs = {}
+        self.extra_outputs = {}
+        self.extra_apis = {}
+        self.extra_reasoning = {}
+        for name in self.go_models:
+            self.model_retry_at.pop(name, None)
         self.model_efforts = str_list_map("efforts")
         self.model_contexts = str_map("contexts")
         self.model_inputs = int_map("inputs")
@@ -3374,16 +3351,6 @@ class BridgeState:
         self.model_apis = {name: base for name, value in str_map("apis").items() if (base := valid_chat_base(value))}
         self.model_reasoning = {
             name: value for name, value in str_map("reasoning").items() if REASONING_FIELD_RE.fullmatch(value)
-        }
-        self.extra_efforts = str_list_map("extra_efforts")
-        self.extra_contexts = str_map("extra_contexts")
-        self.extra_inputs = int_map("extra_inputs")
-        self.extra_outputs = int_map("extra_outputs")
-        self.extra_apis = {
-            name: base for name, value in str_map("extra_apis").items() if (base := valid_chat_base(value))
-        }
-        self.extra_reasoning = {
-            name: value for name, value in str_map("extra_reasoning").items() if REASONING_FIELD_RE.fullmatch(value)
         }
         etag = payload.get("etag")
         self.catalog_etag = (
@@ -3410,12 +3377,7 @@ class BridgeState:
             ):
                 return list(self.models_cache)
             try:
-                catalog = await self.fetch_primary_catalog()
-                if catalog is None:
-                    if self.models_cache:
-                        self.models_fetched_at = time.monotonic()
-                        return list(self.models_cache)
-                    catalog = await self.fetch_models()
+                catalog = await self.fetch_models()
             except InvalidUpstreamKey:
                 raise
             except Exception as error:
@@ -3439,6 +3401,8 @@ class BridgeState:
             self.catalog_retry_at = 0.0
             self.catalog_server_retry_at = 0.0
             self.models_refresh_failed = False
+            if self.go_models:
+                catalog.names = [name for name in catalog.names if name not in self.go_models]
             self.known_models = set(catalog.names)
             if self.models_verified:
                 (
@@ -3475,11 +3439,10 @@ class BridgeState:
         self,
         names: list[str],
         silent: bool = False,
-        strict: bool = False,
-    ) -> tuple[list[str], bool]:
+    ) -> list[str]:
         attempt_timeout = max(1.0, self.verify_timeout / c.VERIFY_MODEL_ATTEMPTS)
 
-        async def check_once(name: str) -> tuple[bool, str, int, bool]:
+        async def check_once(name: str) -> tuple[bool, str, int, bool, float]:
             body: dict[str, Any] = {
                 "model": name,
                 "messages": with_system([{"role": "user", "content": "1*0=0. Explain why."}], self.env_instructions),
@@ -3496,56 +3459,55 @@ class BridgeState:
                     session_id=mint_session_id(),
                 )
             except Exception as error:
-                return False, str(error)[:200], 0, is_network_error(error)
+                return False, str(error)[:200], 0, is_network_error(error), 0.0
             if status != 200:
                 reason = upstream_reason_code(status, text)
                 if status == 429 and retry_after:
                     reason = f"{reason}{c.MSG_RETRY_AFTER_SUFFIX.format(retry_after.strip())}"[:200]
-                return False, reason, status, status >= 500
+                wait = retry_after_seconds(retry_after) or 0.0
+                return False, reason, status, status >= 500, wait
             parsed = parse_response(text)
             if parsed["error"]:
-                return False, str(parsed["error"])[:200], status, False
-            if not parsed["content"] and not parsed["reasoning"] and not parsed["tool_calls"]:
-                return False, c.MSG_MODEL_REASON_EMPTY, status, False
-            return True, "", status, False
+                return False, upstream_reason_code(status, text), status, False, 0.0
+            if (
+                not parsed["content"]
+                and not parsed["reasoning"]
+                and not parsed["reasoning_details"]
+                and not parsed["tool_calls"]
+            ):
+                return False, c.MSG_MODEL_REASON_EMPTY, status, False, 0.0
+            return True, "", status, False, 0.0
 
-        async def check(name: str) -> tuple[bool, str, int]:
+        async def check(name: str) -> tuple[bool, str, int, float]:
             reason = c.MSG_MODEL_REASON_UNKNOWN
             status = 0
+            wait = 0.0
             for attempt in range(c.VERIFY_MODEL_ATTEMPTS):
-                ok, reason, status, retryable = await check_once(name)
+                ok, reason, status, retryable, wait = await check_once(name)
                 if ok:
-                    return True, "", status
+                    return True, "", status, 0.0
                 if not retryable:
-                    return False, reason, status
+                    return False, reason, status, wait
                 if attempt + 1 < c.VERIFY_MODEL_ATTEMPTS:
                     await asyncio.sleep(c.VERIFY_MODEL_RETRY_DELAY_SECONDS * (attempt + 1))
-            return False, reason, status
+            return False, reason, status, wait
 
         semaphore = asyncio.Semaphore(self.verify_concurrency)
-        quota_hit = asyncio.Event()
 
-        async def check_limited(name: str) -> tuple[str, bool, str, int]:
-            if quota_hit.is_set():
-                return name, False, c.MSG_MODEL_REASON_QUOTA, 429
+        async def check_limited(name: str) -> tuple[str, bool, str, int, float]:
             async with semaphore:
-                if quota_hit.is_set():
-                    return name, False, c.MSG_MODEL_REASON_QUOTA, 429
                 try:
-                    ok, reason, status = await asyncio.wait_for(check(name), timeout=self.verify_timeout)
+                    ok, reason, status, wait = await asyncio.wait_for(check(name), timeout=self.verify_timeout)
                 except asyncio.TimeoutError:
-                    return name, False, c.MSG_MODEL_REASON_TIMEOUT, 0
+                    return name, False, c.MSG_MODEL_REASON_UNKNOWN, 0, 0.0
                 except Exception as error:
-                    return name, False, str(error)[:200], 0
-                if status == 429:
-                    quota_hit.set()
-                return name, ok, reason, status
+                    return name, False, str(error)[:200], 0, 0.0
+                return name, ok, reason, status, wait
 
         results = await asyncio.gather(*(check_limited(name) for name in names))
         available_models: list[str] = []
-        quota_exhausted = False
-        quota_logged = False
-        for name, ok, reason, status in results:
+        for name, ok, reason, status, wait in results:
+            self.model_retry_at.pop(name, None)
             if ok:
                 available_models.append(name)
                 if silent:
@@ -3555,46 +3517,35 @@ class BridgeState:
                 context_text = self.model_contexts.get(name) or c.MSG_MODEL_NO_CONTEXT
                 _safe_log_info(c.MSG_MODEL_AVAILABLE.format(name, context_text, effort_text))
                 continue
-            if status == 0:
-                available_models.append(name)
+            if reason == c.REASON_REGION_BLOCKED:
+                _safe_log_warning(c.MSG_MODEL_REGION_BLOCKED.format(name))
                 continue
-            if status == 429 and strict:
-                available_models.append(name)
-                continue
-            if status == 429 and not strict:
-                available_models.append(name)
-                quota_exhausted = True
-                if not quota_logged:
-                    _safe_log_error(c.MSG_QUOTA_EXHAUSTED.format(reason or "HTTP 429"))
-                    log_quota_hint()
-                    quota_logged = True
-                continue
-            if not silent:
-                _safe_log_warning(c.MSG_MODEL_UNAVAILABLE.format(name, reason or c.MSG_MODEL_REASON_UNKNOWN))
-        return available_models, quota_exhausted
+            if status == 429 or reason in (
+                c.REASON_FREE_USAGE_LIMIT,
+                c.REASON_QUOTA_EXCEEDED,
+                c.REASON_RATE_LIMIT,
+            ):
+                if wait > 0:
+                    self.model_retry_at[name] = time.monotonic() + wait
+                _safe_log_warning(c.MSG_MODEL_RATE_LIMITED.format(name, reason or "HTTP 429"))
+        return available_models
 
     async def verify_models(self, names: list[str]) -> list[str]:
-        available_models, quota_exhausted = await self.ping_models(names)
+        available_models = await self.ping_models(names)
         self.models_cache = available_models
         self.available_models = set(available_models)
+        self.rejected_models = set(names) - set(available_models)
         self.models_verified = True
-        self.model_efforts = {name: self.model_efforts.get(name, []) for name in available_models}
-        self.model_contexts = {name: self.model_contexts.get(name, "") for name in available_models}
-        self.model_inputs = {name: self.model_inputs.get(name, 0) for name in available_models}
-        self.model_outputs = {name: self.model_outputs.get(name, 0) for name in available_models}
-        self.model_apis = {name: self.model_apis.get(name, "") for name in available_models}
-        self.model_reasoning = {name: self.model_reasoning.get(name, "") for name in available_models}
         self.models_live = bool(available_models)
         self.models_fetched_at = time.monotonic()
-        if not quota_exhausted:
-            _safe_log_info(c.MSG_MODELS_VERIFIED.format(len(available_models), len(names) - len(available_models)))
+        _safe_log_info(c.MSG_MODELS_VERIFIED.format(len(available_models), len(names) - len(available_models)))
         return available_models
 
     async def refresh_models(self) -> None:
         if time.monotonic() < max(self.catalog_retry_at, self.catalog_server_retry_at):
             return
         try:
-            catalog = await self.fetch_primary_catalog()
+            catalog = await self.fetch_models()
         except InvalidUpstreamKey as error:
             self.models_refresh_failed = True
             _safe_log_error(str(error))
@@ -3608,14 +3559,20 @@ class BridgeState:
             else:
                 _safe_log_warning(c.MSG_MODELS_UNAVAILABLE.format(error))
             return
-        if catalog is None:
-            self.models_fetched_at = time.monotonic()
-            self.catalog_retry_at = 0.0
-            self.catalog_server_retry_at = 0.0
-            self.models_refresh_failed = False
-            self.save_catalog_cache()
-            return
+        try:
+            meta = await self.fetch_catalog_models()
+        except Exception as error:
+            _safe_log_warning(c.MSG_MODELS_CATALOG_UNAVAILABLE.format(error))
+            meta = None
+        if meta is not None:
+            self.set_go_models(meta.go_names)
         names = catalog.names
+        if not names:
+            self.models_refresh_failed = True
+            return
+        if self.go_models:
+            names = [name for name in names if name not in self.go_models]
+            catalog.names = [name for name in catalog.names if name not in self.go_models]
         if not names:
             self.models_refresh_failed = True
             return
@@ -3624,19 +3581,29 @@ class BridgeState:
         extras = set(self.extra_models)
         removed = sorted(known - current - extras)
         for name in removed:
+            self.model_retry_at.pop(name, None)
             _safe_log_warning(c.MSG_MODEL_REMOVED.format(name))
+        self.rejected_models -= set(removed)
         added = [name for name in names if name not in known]
         available = set(self.available_models) - set(removed)
         if self.verify_models_enabled:
-            targets = list(added) if available else list(names)
+            now = time.monotonic()
+            pending = [name for name in sorted(self.rejected_models) if self.model_retry_at.get(name, 0.0) <= now]
+            if available:
+                targets = [name for name in added if self.model_retry_at.get(name, 0.0) <= now]
+            else:
+                targets = [name for name in names if self.model_retry_at.get(name, 0.0) <= now]
+            targets.extend(name for name in pending if name not in targets)
             if targets:
-                available_added, _ = await self.ping_models(targets, silent=True)
-                available |= set(available_added)
+                verified = await self.ping_models(targets, silent=True)
+                available |= set(verified)
+                target_set = set(targets)
+                self.rejected_models = (self.rejected_models - target_set) | (target_set - set(verified))
         else:
             available = set(current) | extras
+            self.rejected_models.clear()
+            self.model_retry_at.clear()
         self.models_verified = True
-        if self.discover_enabled and self.catalog_source == "inference":
-            available |= set(await self.discover_models(current))
         for name in added:
             if name not in available:
                 continue
@@ -3777,21 +3744,14 @@ class BridgeState:
             self.models_live = False
             _safe_log_warning(c.MSG_MODELS_UNAVAILABLE.format(fetch_error))
             self.known_models = set()
-            if self.load_catalog_cache():
-                return
-            extras = await self.discover_models(set())
-            if extras:
-                self.models_cache = list(extras)
-                self.available_models = set(extras)
-                self.model_efforts = {name: self.extra_efforts.get(name, []) for name in extras}
-                self.model_contexts = {name: self.extra_contexts.get(name, "") for name in extras}
-                self.model_inputs = {name: self.extra_inputs.get(name, 0) for name in extras}
-                self.model_outputs = {name: self.extra_outputs.get(name, 0) for name in extras}
-                self.model_apis = {name: self.extra_apis.get(name, "") for name in extras}
-                self.model_reasoning = {name: self.extra_reasoning.get(name, "") for name in extras}
-                self.models_verified = True
-                self.models_live = True
-                self.models_fetched_at = time.monotonic()
+            try:
+                cache_go_catalog = await self.fetch_catalog_models()
+            except Exception as error:
+                _safe_log_warning(c.MSG_MODELS_CATALOG_UNAVAILABLE.format(error))
+                cache_go_catalog = None
+            if cache_go_catalog is not None:
+                self.set_go_models(cache_go_catalog.go_names)
+            self.load_catalog_cache()
             return
 
         self.model_efforts = catalog.efforts
@@ -3804,6 +3764,17 @@ class BridgeState:
         self.models_cache = names
         self.models_fetched_at = time.monotonic()
 
+        go_catalog: ModelCatalog | None = None
+        try:
+            go_catalog = await self.fetch_catalog_models()
+        except Exception as error:
+            _safe_log_warning(c.MSG_MODELS_CATALOG_UNAVAILABLE.format(error))
+        if go_catalog is not None:
+            self.set_go_models(go_catalog.go_names)
+        if self.go_models:
+            names = [name for name in names if name not in self.go_models]
+            catalog.names = [name for name in catalog.names if name not in self.go_models]
+
         if self.verify_models_enabled and names:
             await self.verify_models(names)
         else:
@@ -3814,9 +3785,6 @@ class BridgeState:
             self.known_models = set(names)
             self.available_models = set(names)
             self.models_verified = True
-        extras = await self.discover_models(set(names))
-        if extras:
-            self.available_models |= set(extras)
         (
             merged,
             cache,
@@ -4133,7 +4101,9 @@ async def execute_upstream(
             )
         if status == 200 and attempt < attempts:
             probe = parse_response(text)
-            output_started = bool(probe["content"] or probe["reasoning"] or probe["tool_calls"])
+            output_started = bool(
+                probe["content"] or probe["reasoning"] or probe["reasoning_details"] or probe["tool_calls"]
+            )
             retryable_finish = probe.get("finish_failure") == c.MSG_STREAM_INCOMPLETE
             if not probe["error"] and not output_started and (not probe.get("saw_finish") or retryable_finish):
                 delay = state.retry_delay(attempt)
@@ -5367,11 +5337,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--verify-models",
         action=argparse.BooleanOptionalAction,
         default=c.DEFAULT_VERIFY_MODELS,
-    )
-    parser.add_argument(
-        "--discover-models",
-        action=argparse.BooleanOptionalAction,
-        default=c.DISCOVER_MODELS,
     )
     parser.add_argument(
         "--models-ttl",

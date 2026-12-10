@@ -97,7 +97,7 @@ Account: user@example.com
 
 If no personal key is set, it prints `Account: public key (no personal API key configured)`. An invalid key produces `Invalid OpenCode API key: ...` (HTTP 401 while checking the model list); the bridge exits before loading and verifying models and does not fall back to `public`. An HTTP 403 during the check is not treated as an invalid key: the bridge keeps starting, marks the key as unverified, and requests proceed normally. Keys with restricted permissions (inference only) may not have access to Console data — in that case the bridge prints `Account: personal API key (account details unavailable)`.
 
-If model verification is enabled (`--verify-models`) and an HTTP 429 arrives during verification, the bridge stops starting new checks and logs `Free model quota exhausted ...`. Already running parallel checks finish. A free-channel refusal does not prove the quota is exhausted: switch to another free model, try another key, or wait for the reset. Models that returned 429 stay in the list because the limit is temporary and is lifted after the reset.
+If model verification (`--verify-models`, enabled by default) receives HTTP 429, the remaining models are still checked. Only models that answer HTTP 200 are added to `/v1/models`. Models blocked by region (HTTP 403 `region_blocked`) are printed as a separate `...: region blocked (another IP may work)` line and can be enabled by changing IP. Models with HTTP 429 are printed as `...: rate limited (...)`; the limit is temporary and is lifted after the reset. Other unavailable models are not printed and do not enter the list. A free-channel refusal does not prove the quota is exhausted: switch to another free model, try another key, or wait for the reset.
 
 The examples below use the bridge key `oc_sk_bridge_key`.
 
@@ -326,8 +326,7 @@ Defaults are defined in `core/constants.py`; CLI flags override them.
 | Attempts per request | `--retry-attempts` | `3` |
 | Minimum output limit | `--min-output-tokens`, `OPENCODE_BRIDGE_MIN_OUTPUT_TOKENS` | `32000` |
 | Trim reasoning from completed turns | `--trim-reasoning`, `OPENCODE_BRIDGE_TRIM_REASONING` | disabled |
-| Verify models on startup | `--verify-models` / `--no-verify-models` | disabled |
-| Discover all free models | `--discover-models` / `--no-discover-models` | enabled, without probing models |
+| Verify models on startup | `--verify-models` / `--no-verify-models` | enabled |
 | All models | `--all-models` | free models only |
 | Model list cache | `--models-ttl` | `300` seconds |
 | Parallel verification checks | `--verify-concurrency` | `4` |
@@ -366,7 +365,7 @@ By default `reasoning_effort` works in `auto` mode: a valid value from the reque
 
 #### Model list
 
-Model verification at startup is disabled by default so as not to spend quota on probe requests; enable it with `--verify-models`. The model list comes from the OpenCode catalog, while the service endpoint `/inference/v1/models` is used for key validation and as a fallback. The availability of a specific model is discovered on the first real request. The catalog is refreshed every 5 minutes; after an error the next cycle starts in 60 seconds. `--verify-concurrency` and `--verify-timeout` apply only when verification is enabled. With `--discover-models` the bridge adds free models from the catalog that are missing from the OpenCode list; discovery does not run with `--all-models`.
+The model list comes only from `/inference/v1/models`. The `models.opencode.ai` catalog is no longer used to add models: it is read only to exclude models from the `opencode-go` provider. Model verification at startup is enabled by default: every model from `/inference/v1/models` is probed with a real request. Free models that only expose `api.responses` in the catalog are also probed through chat-completions and enter the list when they answer `200`. Only models that answer `200` enter the list; models restricted by region and `429` responses are printed as separate lines and do not enter the list. Disable verification with `--no-verify-models`; then every model from `/inference/v1/models` is listed without probe requests. `/inference/v1/models` is also used for key validation and as the model list source. The list cache is refreshed every 5 minutes; after an error the next cycle starts in 60 seconds. `--verify-concurrency` and `--verify-timeout` apply only when verification is enabled.
 
 ### 🌍 Egress pool
 
@@ -921,7 +920,7 @@ python3 start.py
 ## 🔄 How It Works
 
 1. **Startup:** `start.py` creates the virtual environment, installs dependencies, and launches `core/opencode_bridge.py` under a supervisor.
-2. **Key check:** the bridge validates the personal OpenCode key, prints the connected account, and loads the free model catalog.
+2. **Key check:** the bridge validates the personal OpenCode key, prints the connected account, loads the free model catalog, and probes every model with a real request.
 3. **Client request:** an IDE, CLI, or SDK sends an OpenAI-compatible request to `/v1/chat/completions` or `/v1/completions`.
 4. **Translation:** the bridge keeps only official client fields, adds service headers, and forwards the request to OpenCode through the selected egress.
 5. **Response:** text and reasoning are streamed back; tool calls are sent once they are fully collected.
@@ -963,7 +962,8 @@ In systemd mode on Linux the same messages also go to the `journalctl --user` jo
 - `Invalid OpenCode API key: ...` — OpenCode rejected the personal key from `OPENCODE_PERSONAL_API_KEY`; fix the key. The bridge exits, and models are not loaded or verified.
 - `Cannot verify OpenCode API key, continuing: ...` — failed to fetch account data (network or OpenCode error); startup continues.
 - `Upstream HTTP 429: ...` — free model limit on a request. A free-channel refusal does not prove the quota is exhausted: switch to another free model, try another key, or wait for the reset. The same hint is printed after this line.
-- `Free model quota exhausted ...` — a 429 was detected while model verification was enabled; new checks are stopped, and models that returned 429 stay in the list and become available after the reset.
+- `...: region blocked (another IP may work)` — the model is unavailable from the current region; changing the IP may enable it. It does not enter `/v1/models`.
+- `...: rate limited (...)` — the model currently returns HTTP 429; the limit is temporary, and the bridge re-checks such models on every catalog refresh and returns them to the list after the reset.
 - `Upstream stream error: ...` — OpenCode returned an error inside a stream with HTTP 200; the bridge logs it, ends the stream, and writes the final status in the `chat ... upstream=...` line.
 - `Egress ... failed (...); cooling down for ...` — the egress was temporarily excluded from the pool after a connection error; the request was retried through the next available egress.
 - `All egresses are cooling down; next available in ...` — all egresses are temporarily unavailable; the client receives `503` with `Retry-After`.
@@ -974,9 +974,8 @@ In systemd mode on Linux the same messages also go to the `journalctl --user` jo
 - `Request shape (status ...): ...` — the shape of a rejected upstream request (number of tools, their total descriptions/schemas, presence of `<env>`, body size) without content; it helps distinguish quota from a shape rejection. The line is written for any `4xx`/`5xx` response.
 - Every log line inside a request has a `request=msg_...` suffix; the identifier is taken from the incoming `x-opencode-request` if it is valid, otherwise it is generated. With `--request-id-header` the same identifier is sent upstream in the `x-opencode-request` header.
 - `Loaded cached model catalog: ...` — the model list was loaded from disk because upstream was unavailable at startup.
-- `Models verified: 0 available` — all models are unavailable, usually due to a limit.
-- `Additional free models added: ...` — the result of catalog model discovery; with `--verify-models` only models that answered `200` are added, otherwise all free catalog models are added.
-- `Cannot load the OpenCode model catalog: ...` — failed to load `models.opencode.ai`; discovery of additional models was skipped.
+- `Models verified: 0 available` — all models are unavailable, usually due to a limit or regional restrictions.
+- `Cannot load the OpenCode model catalog: ...` — failed to read the catalog used only for the Go-model filter; the list from `/inference/v1/models` keeps working.
 - `Cannot load models from upstream: ...` — no access to `opencode.ai`; while the model list is empty, the bridge retries loading every 60 seconds.
 - `Unexpected error: ... Address already in use` — the port is busy; choose another one with `--port`.
 - `request body exceeds ...` / HTTP 413 — increase `--max-request-mb` if the context is larger than 128 MB.
