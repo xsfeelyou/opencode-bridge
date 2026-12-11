@@ -1,6 +1,6 @@
 [project]
 name = "opencode-bridge"
-version = "0.0.1"
+version = "0.0.4"
 description = "OpenAI-compatible bridge to free OpenCode models"
 readme = "README.md"
 keywords = [ "bridge", "cli", "llm", "openai", "opencode" ]

@@ -329,7 +329,7 @@ Defaults are defined in `core/constants.py`; CLI flags override them.
 | Verify models on startup | `--verify-models` / `--no-verify-models` | enabled |
 | All models | `--all-models` | free models only |
 | Model list cache | `--models-ttl` | `300` seconds |
-| Parallel verification checks | `--verify-concurrency` | `4` |
+| Parallel verification checks | `--verify-concurrency` | `1` |
 | Per-model verification timeout | `--verify-timeout` | `30` seconds |
 | Reasoning effort | `--reasoning-effort` | `auto` |
 | Compact tools | `--compact-tools`, `OPENCODE_BRIDGE_COMPACT_TOOLS` | `always` |
@@ -365,7 +365,7 @@ By default `reasoning_effort` works in `auto` mode: a valid value from the reque
 
 #### Model list
 
-The model list comes only from `/inference/v1/models`. The `models.opencode.ai` catalog is no longer used to add models: it is read only to exclude models from the `opencode-go` provider. Model verification at startup is enabled by default: every model from `/inference/v1/models` is probed with a real request. Free models that only expose `api.responses` in the catalog are also probed through chat-completions and enter the list when they answer `200`. Only models that answer `200` enter the list; models restricted by region and `429` responses are printed as separate lines and do not enter the list. Disable verification with `--no-verify-models`; then every model from `/inference/v1/models` is listed without probe requests. `/inference/v1/models` is also used for key validation and as the model list source. The list cache is refreshed every 5 minutes; after an error the next cycle starts in 60 seconds. `--verify-concurrency` and `--verify-timeout` apply only when verification is enabled.
+The model list comes only from `/inference/v1/models`. The `models.opencode.ai` catalog is no longer used to add models: it is read only to exclude models from the `opencode-go` provider. Model verification at startup is enabled by default: every model from `/inference/v1/models` is probed with a real request. Startup verification runs in the background: the bridge starts accepting requests without waiting for it, and each verified model is logged as soon as it is checked, with a 5-second pause between checks. Free models that only expose `api.responses` in the catalog are also probed through chat-completions and enter the list when they answer `200`. Only models that answer `200` enter the list; models restricted by region and `429` responses are printed as separate lines and do not enter the list. Disable verification with `--no-verify-models`; then every model from `/inference/v1/models` is listed without probe requests. `/inference/v1/models` is also used for key validation and as the model list source. The list cache is refreshed every 5 minutes; after an error the next cycle starts in 60 seconds. `--verify-concurrency` and `--verify-timeout` apply only when verification is enabled.
 
 ### 🌍 Egress pool
 
@@ -441,7 +441,7 @@ On first run:
 
 **Manage the application with `app_manager.py`**
 
-`start.py` does not enable or disable autostart. `app_manager.py` without arguments opens an interactive menu that can enable or disable autostart and open the application status screen with start, stop, and restart controls.
+`start.py` does not enable or disable autostart. `app_manager.py` without arguments opens an interactive menu that shows the local and GitHub versions, enables or disables autostart, opens the application status screen with start, stop, and restart controls, and checks for or installs updates. Updates are applied with `git pull`; when local edits block a regular pull, the manager saves them to `git stash` and forces the working tree to match the remote branch.
 
 | Action | Windows | Linux, macOS, FreeBSD |
 | --- | --- | --- |
@@ -451,6 +451,8 @@ On first run:
 | Start | `.venv\Scripts\python.exe app_manager.py --start` | `.venv/bin/python3 app_manager.py --start` |
 | Stop | `.venv\Scripts\python.exe app_manager.py --stop` | `.venv/bin/python3 app_manager.py --stop` |
 | Restart | `.venv\Scripts\python.exe app_manager.py --restart` | `.venv/bin/python3 app_manager.py --restart` |
+| Check updates | `.venv\Scripts\python.exe app_manager.py --check-updates` | `.venv/bin/python3 app_manager.py --check-updates` |
+| Update | `.venv\Scripts\python.exe app_manager.py --update` | `.venv/bin/python3 app_manager.py --update` |
 
 <details>
 <summary>🪟 <b>Windows</b></summary>

@@ -2284,6 +2284,7 @@ class BridgeState:
         self.extra_apis: dict[str, str] = {}
         self.extra_reasoning: dict[str, str] = {}
         self.models_verified = False
+        self.pending_verify_models: list[str] = []
         self.models_live = False
         self.models_refresh_failed = False
         self.models_fetched_at = 0.0
@@ -2311,6 +2312,7 @@ class BridgeState:
         self.transport = "none"
         self.models_lock = asyncio.Lock()
         self.socks_lock = asyncio.Lock()
+        self.startup_models_done = asyncio.Event()
         for raw, reason in self.egress_pool.rejected:
             _safe_log_warning(c.MSG_EGRESS_REJECTED.format(redact_url(raw), reason))
         if any(slot.entry.id != DIRECT_ID for slot in self.egress_pool.slots):
@@ -3493,53 +3495,91 @@ class BridgeState:
             return False, reason, status, wait
 
         semaphore = asyncio.Semaphore(self.verify_concurrency)
+        last_finished_at: float | None = None
 
         async def check_limited(name: str) -> tuple[str, bool, str, int, float]:
+            nonlocal last_finished_at
             async with semaphore:
+                if last_finished_at is not None:
+                    delay = c.VERIFY_MODEL_DELAY_SECONDS - (time.monotonic() - last_finished_at)
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                result: tuple[str, bool, str, int, float]
                 try:
                     ok, reason, status, wait = await asyncio.wait_for(check(name), timeout=self.verify_timeout)
                 except asyncio.TimeoutError:
-                    return name, False, c.MSG_MODEL_REASON_UNKNOWN, 0, 0.0
+                    result = (name, False, c.MSG_MODEL_REASON_UNKNOWN, 0, 0.0)
                 except Exception as error:
-                    return name, False, str(error)[:200], 0, 0.0
-                return name, ok, reason, status, wait
+                    result = (name, False, str(error)[:200], 0, 0.0)
+                else:
+                    result = (name, ok, reason, status, wait)
+                last_finished_at = time.monotonic()
+                return result
 
-        results = await asyncio.gather(*(check_limited(name) for name in names))
-        available_models: list[str] = []
-        for name, ok, reason, status, wait in results:
-            self.model_retry_at.pop(name, None)
-            if ok:
-                available_models.append(name)
-                if silent:
+        tasks = [asyncio.create_task(check_limited(name)) for name in names]
+        available_names: set[str] = set()
+        try:
+            for future in asyncio.as_completed(tasks):
+                name, ok, reason, status, wait = await future
+                self.model_retry_at.pop(name, None)
+                if ok:
+                    available_names.add(name)
+                    if silent:
+                        continue
+                    efforts = self.model_efforts.get(name) or []
+                    effort_text = ", ".join(efforts) if efforts else c.MSG_MODEL_NO_EFFORT
+                    context_text = self.model_contexts.get(name) or c.MSG_MODEL_NO_CONTEXT
+                    _safe_log_info(c.MSG_MODEL_AVAILABLE.format(name, context_text, effort_text))
                     continue
-                efforts = self.model_efforts.get(name) or []
-                effort_text = ", ".join(efforts) if efforts else c.MSG_MODEL_NO_EFFORT
-                context_text = self.model_contexts.get(name) or c.MSG_MODEL_NO_CONTEXT
-                _safe_log_info(c.MSG_MODEL_AVAILABLE.format(name, context_text, effort_text))
-                continue
-            if reason == c.REASON_REGION_BLOCKED:
-                _safe_log_warning(c.MSG_MODEL_REGION_BLOCKED.format(name))
-                continue
-            if status == 429 or reason in (
-                c.REASON_FREE_USAGE_LIMIT,
-                c.REASON_QUOTA_EXCEEDED,
-                c.REASON_RATE_LIMIT,
-            ):
-                if wait > 0:
-                    self.model_retry_at[name] = time.monotonic() + wait
-                _safe_log_warning(c.MSG_MODEL_RATE_LIMITED.format(name, reason or "HTTP 429"))
-        return available_models
+                if reason == c.REASON_REGION_BLOCKED:
+                    _safe_log_warning(c.MSG_MODEL_REGION_BLOCKED.format(name))
+                    continue
+                if status == 429 or reason in (
+                    c.REASON_FREE_USAGE_LIMIT,
+                    c.REASON_QUOTA_EXCEEDED,
+                    c.REASON_RATE_LIMIT,
+                ):
+                    if wait > 0:
+                        self.model_retry_at[name] = time.monotonic() + wait
+                    _safe_log_warning(c.MSG_MODEL_RATE_LIMITED.format(name, reason or "HTTP 429"))
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+        return [name for name in names if name in available_names]
 
     async def verify_models(self, names: list[str]) -> list[str]:
         available_models = await self.ping_models(names)
-        self.models_cache = available_models
-        self.available_models = set(available_models)
-        self.rejected_models = set(names) - set(available_models)
-        self.models_verified = True
-        self.models_live = bool(available_models)
-        self.models_fetched_at = time.monotonic()
+        async with self.models_lock:
+            self.models_cache = available_models
+            self.available_models = set(available_models)
+            self.rejected_models = set(names) - set(available_models)
+            self.models_verified = True
+            self.models_live = bool(available_models)
+            self.models_fetched_at = time.monotonic()
         _safe_log_info(c.MSG_MODELS_VERIFIED.format(len(available_models), len(names) - len(available_models)))
         return available_models
+
+    async def verify_pending_models(self) -> None:
+        names = [name for name in self.pending_verify_models if name in self.known_models]
+        self.pending_verify_models = []
+        if not names:
+            return
+        try:
+            await self.verify_models(names)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            _safe_log_warning(c.MSG_MODELS_CACHE_STALE.format(error))
+            return
+        self.save_catalog_cache()
+
+    async def startup_models_loop(self) -> None:
+        try:
+            await self.verify_pending_models()
+        finally:
+            self.startup_models_done.set()
+        await self.models_refresh_loop()
 
     async def refresh_models(self) -> None:
         if time.monotonic() < max(self.catalog_retry_at, self.catalog_server_retry_at):
@@ -3680,7 +3720,7 @@ class BridgeState:
             elif status == 200:
                 self.egress_pool.succeeded(index)
 
-    async def refresh_metadata(self) -> None:
+    async def refresh_metadata(self, verify: bool = True) -> list[str]:
         await self.probe_egresses()
         version_task = asyncio.create_task(self.load_version())
         models_task = asyncio.create_task(
@@ -3740,6 +3780,7 @@ class BridgeState:
             self.extra_outputs = {}
             self.extra_apis = {}
             self.extra_reasoning = {}
+            self.pending_verify_models = []
             self.models_verified = False
             self.models_live = False
             _safe_log_warning(c.MSG_MODELS_UNAVAILABLE.format(fetch_error))
@@ -3752,7 +3793,7 @@ class BridgeState:
             if cache_go_catalog is not None:
                 self.set_go_models(cache_go_catalog.go_names)
             self.load_catalog_cache()
-            return
+            return []
 
         self.model_efforts = catalog.efforts
         self.model_contexts = catalog.contexts
@@ -3775,8 +3816,20 @@ class BridgeState:
             names = [name for name in names if name not in self.go_models]
             catalog.names = [name for name in catalog.names if name not in self.go_models]
 
+        self.pending_verify_models = []
         if self.verify_models_enabled and names:
-            await self.verify_models(names)
+            if verify:
+                await self.verify_models(names)
+            else:
+                self.pending_verify_models = list(names)
+                self.known_models = set(names)
+                self.models_cache = list(names)
+                self.models_live = bool(names)
+                self.models_verified = False
+                self.models_fetched_at = time.monotonic()
+                self.models_refresh_failed = False
+                self.save_catalog_cache()
+                return list(names)
         else:
             for name in names:
                 effort_text = ", ".join(catalog.efforts.get(name, [])) or c.MSG_MODEL_NO_EFFORT
@@ -3808,6 +3861,7 @@ class BridgeState:
         self.known_models = set(names)
         self.models_refresh_failed = False
         self.save_catalog_cache()
+        return list(names)
 
     async def call_upstream(
         self,
@@ -5409,8 +5463,7 @@ async def run_bridge(args: argparse.Namespace, api_keys: list[str], default_api_
     await state.start_transport()
     try:
         _safe_log_info(c.MSG_STARTUP.format(c.APP_NAME, c.APP_VERSION))
-        await state.refresh_metadata()
-        _safe_log_info(c.MSG_SEPARATOR)
+        await state.refresh_metadata(verify=False)
         app = web.Application(
             middlewares=[log_middleware, cors_middleware, auth_middleware],
             client_max_size=state.max_request_bytes,
@@ -5434,19 +5487,30 @@ async def run_bridge(args: argparse.Namespace, api_keys: list[str], default_api_
             except (NotImplementedError, RuntimeError, ValueError, AttributeError):
                 pass
         version_task = asyncio.create_task(state.version_refresh_loop())
-        models_task = asyncio.create_task(state.models_refresh_loop())
+        models_task = asyncio.create_task(state.startup_models_loop())
         try:
             await runner.setup()
             site = web.TCPSite(runner, c.BIND_HOST, args.port, backlog=256, reuse_address=True)
             await site.start()
-            remote_host = local_ip_address()
-            _safe_log_info(c.MSG_BASE_URL_LOCAL.format(args.port))
-            if remote_host:
-                _safe_log_info(c.MSG_BASE_URL_REMOTE.format(remote_host, args.port))
-            else:
-                _safe_log_warning(c.MSG_BASE_URL_REMOTE_UNAVAILABLE)
-            _safe_log_info(c.MSG_API_KEY.format(", ".join(api_keys)), redact=False)
-            _safe_log_info(c.MSG_SEPARATOR)
+            startup_wait = asyncio.create_task(state.startup_models_done.wait())
+            stop_wait = asyncio.create_task(stop_event.wait())
+            try:
+                await asyncio.wait((startup_wait, stop_wait), return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for waiter in (startup_wait, stop_wait):
+                    if not waiter.done():
+                        waiter.cancel()
+                await asyncio.gather(startup_wait, stop_wait, return_exceptions=True)
+            if state.startup_models_done.is_set():
+                remote_host = local_ip_address()
+                _safe_log_info(c.MSG_SEPARATOR)
+                _safe_log_info(c.MSG_BASE_URL_LOCAL.format(args.port))
+                if remote_host:
+                    _safe_log_info(c.MSG_BASE_URL_REMOTE.format(remote_host, args.port))
+                else:
+                    _safe_log_warning(c.MSG_BASE_URL_REMOTE_UNAVAILABLE)
+                _safe_log_info(c.MSG_API_KEY.format(", ".join(api_keys)), redact=False)
+                _safe_log_info(c.MSG_SEPARATOR)
             await stop_event.wait()
         finally:
             _safe_log_info(c.MSG_SHUTDOWN)

@@ -1,7 +1,7 @@
 from ipaddress import IPv4Address
 
 APP_NAME = "OpenCode Bridge"
-APP_VERSION = "0.0.1"
+APP_VERSION = "0.0.4"
 
 DIRS = {"LOGS": "logs", "DATA": "data"}
 
@@ -74,7 +74,7 @@ CATALOG_CACHE_MAX_BYTES = 2 * 1024 * 1024
 OPENCODE_PERSONAL_API_KEY = ""
 OPENCODE_BRIDGE_UPSTREAM_KEY = "public"
 OPENCODE_BRIDGE_MODELS_TTL = 300.0
-OPENCODE_BRIDGE_VERIFY_CONCURRENCY = 4
+OPENCODE_BRIDGE_VERIFY_CONCURRENCY = 1
 OPENCODE_BRIDGE_VERIFY_TIMEOUT = 30.0
 OPENCODE_BRIDGE_REASONING_EFFORT = "auto"
 
@@ -91,6 +91,7 @@ CLI_VERSION_URL = "https://registry.npmjs.org/@opencode/cli/latest"
 VERIFY_MODEL_MAX_TOKENS = 64
 VERIFY_MODEL_ATTEMPTS = 3
 VERIFY_MODEL_RETRY_DELAY_SECONDS = 2.0
+VERIFY_MODEL_DELAY_SECONDS = 5.0
 
 SKILL_TOOL_NAME = "skill"
 SUBAGENT_TOOL_NAME = "subagent"
@@ -286,6 +287,8 @@ APP_MANAGER_AUTOSTART_DISABLED = "Autostart: disabled"
 APP_MANAGER_MENU_ENABLE_AUTOSTART = "[1] Enable autostart"
 APP_MANAGER_MENU_DISABLE_AUTOSTART = "[2] Disable autostart"
 APP_MANAGER_MENU_STATUS = "[3] Show application status"
+APP_MANAGER_MENU_CHECK_UPDATES = "[4] Check for updates"
+APP_MANAGER_MENU_INSTALL_UPDATE = "[4] Install update"
 APP_MANAGER_MENU_START = "[1] Start application"
 APP_MANAGER_MENU_STOP = "[1] Stop application"
 APP_MANAGER_MENU_RESTART = "[2] Restart application"
@@ -295,7 +298,8 @@ APP_MANAGER_PROMPT = "Select an option: "
 APP_MANAGER_UNKNOWN_OPTION = "Unknown option: {0}"
 APP_MANAGER_EXITING = "Exiting"
 APP_MANAGER_USAGE = (
-    "Usage: python app_manager.py [--enable-autostart | --disable-autostart | --status | --start | --stop | --restart]"
+    "Usage: python app_manager.py [--enable-autostart | --disable-autostart | --status | --start | --stop | --restart "
+    "| --check-updates | --update]"
 )
 APP_MANAGER_STARTED = "Application started"
 APP_MANAGER_ALREADY_RUNNING = "Application is already running"
@@ -305,10 +309,41 @@ APP_MANAGER_NOT_RUNNING = "Application is not running"
 APP_MANAGER_STOP_FAILED = "Failed to stop the application"
 APP_MANAGER_RESTARTED = "Application restarted"
 APP_MANAGER_RESTART_FAILED = "Failed to restart the application"
+APP_MANAGER_VERSION = "Version: {0}"
+APP_MANAGER_LATEST_VERSION = "Latest version: {0}"
+APP_MANAGER_LATEST_VERSION_UNKNOWN = "Latest version: unknown"
+APP_MANAGER_CHECKING_UPDATES = "Checking for updates..."
+APP_MANAGER_UPDATE_AVAILABLE = "Update available: {0} -> {1}"
+APP_MANAGER_UPDATE_NOT_AVAILABLE = "No updates available"
+APP_MANAGER_UPDATE_CHECK_FAILED = "Failed to check for updates: {0}"
+APP_MANAGER_UPDATE_CONFIRM = "Install update {0} -> {1}? Local changes may be overwritten. [y/N]: "
+APP_MANAGER_UPDATE_CANCELLED = "Update cancelled"
+APP_MANAGER_UPDATE_INSTALLING = "Installing update..."
+APP_MANAGER_UPDATE_INSTALLED = "Update installed"
+APP_MANAGER_UPDATE_INSTALLED_FORCED = "Update installed (local changes were overwritten)"
+APP_MANAGER_UPDATE_INSTALL_FAILED = "Failed to install the update: {0}"
+APP_MANAGER_UPDATE_UNKNOWN_ERROR = "unknown error"
+APP_MANAGER_UPDATE_RESTART_PROMPT = "Restart the application now? [y/N]: "
+APP_MANAGER_UPDATE_RESTART_SKIPPED = "The application was not restarted; restart it later to apply the update"
 ERROR_APP_MANAGER_START = "Manager failed to launch the application: {0}"
 ERROR_APP_MANAGER_STOP = "Manager failed to stop the application (PIDs: {0})"
 ERROR_APP_MANAGER_STOP_UNKNOWN = "Manager failed to stop the application: the process was not found"
 ERROR_APP_MANAGER_LOG = "Manager cannot open the application log: {0}"
+
+UPDATE_VERSION_FILE = "core/constants.py"
+UPDATE_GIT_CHECK_TIMEOUT_SECONDS = 60.0
+UPDATE_GIT_INSTALL_TIMEOUT_SECONDS = 300.0
+UPDATE_STASH_MESSAGE = "opencode-bridge: automatic backup before forced update"
+ERROR_UPDATE_GIT_MISSING = "git executable not found"
+ERROR_UPDATE_NOT_REPOSITORY = "the project directory is not a git repository"
+ERROR_UPDATE_DETACHED_HEAD = "the repository is in a detached HEAD state"
+ERROR_UPDATE_FETCH = "git fetch failed: {0}"
+ERROR_UPDATE_VERSION_READ = "cannot read APP_VERSION from the repository"
+ERROR_UPDATE_GIT_EXIT = "exit code {0}"
+ERROR_UPDATE_GIT_TIMEOUT = "git command timed out after {0} seconds"
+ERROR_UPDATE_RESET = "forced update failed: {0}"
+INFO_UPDATE_INSTALLED = "Application update installed"
+ERROR_UPDATE_INSTALL = "Application update failed: {0}"
 
 REASON_FREE_TIER_GATE = "free_tier_gate"
 REASON_AUTH = "invalid_api_key"
